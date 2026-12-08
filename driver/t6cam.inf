@@ -1,0 +1,50 @@
+; t6cam.inf: Tobii Tracker 6 camera interface under Wine (tracker6-gamehub).
+; Declares the camera's kernel-streaming device interfaces, with the
+; DirectShow filter (t6camctl) and name Tobii Game Hub expects, and installs
+; t6cam.sys, which enables them while the camera is present.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Camera
+ClassGuid   = {ca3e7ab9-b4c3-4ae6-8251-579ef933890f}
+Provider    = %Provider%
+DriverVer   = 12/08/2026,1.0.0.0
+
+[Manufacturer]
+%Provider% = Models, NTamd64
+
+[Models.NTamd64]
+%DeviceDesc% = T6Cam, USB\VID_2104&PID_0410&MI_00
+
+[T6Cam.NTamd64]
+; the driver file is placed in system32\drivers by the installer
+
+[T6Cam.NTamd64.Interfaces]
+AddInterface = {6994ad05-93ef-11d0-a3cc-00a0c9223196}, , T6Cam.Interface
+AddInterface = {65e8773d-8f56-11d0-a3b9-00a0c9223196}, , T6Cam.Interface
+AddInterface = {e5323777-f976-4f5b-9b55-b94699c46e44}, , T6Cam.Interface
+AddInterface = {24e552d7-6523-47f7-a647-d3465bf1f5ca}, , T6Cam.Interface
+
+[T6Cam.Interface]
+AddReg = T6Cam.Interface.AddReg
+
+[T6Cam.Interface.AddReg]
+HKR,,CLSID,,%T6CamCtlClsid%
+HKR,,FriendlyName,,%FriendlyName%
+
+[T6Cam.NTamd64.Services]
+AddService = t6cam, 0x00000002, T6Cam.Service
+
+[T6Cam.Service]
+DisplayName   = %ServiceName%
+ServiceType   = 1   ; SERVICE_KERNEL_DRIVER
+StartType     = 3   ; SERVICE_DEMAND_START
+ErrorControl  = 1   ; SERVICE_ERROR_NORMAL
+ServiceBinary = %12%\t6cam.sys
+
+[Strings]
+Provider      = "tracker6-gamehub"
+DeviceDesc    = "Tobii IR Camera (Tracker 6)"
+FriendlyName  = "Tobii IR Camera"
+ServiceName   = "Tracker 6 camera interface"
+T6CamCtlClsid = "{84197ADD-0D8D-4558-9DFB-947302AD20B4}"

@@ -1,0 +1,611 @@
+#!/usr/bin/env bash
+# tracker6: adds the Tobii Tracker 6 camera bridge to a Wine prefix that has
+# Tobii Game Hub installed, so Game Hub can use the tracker under Wine.
+#
+#   tracker6 install   [options]   add the bridge (safe to run again)
+#   tracker6 status    [options]   check everything, change nothing
+#   tracker6 repair    [options]   put back anything missing or replaced
+#   tracker6 uninstall [options]   remove the bridge, restore Tobii's file
+#   tracker6 version               print the version
+#
+# Options:
+#   --prefix DIR   the Wine prefix (default: $WINEPREFIX, else ~/Games/star-citizen)
+#   --wine DIR     the runner's bin folder (default: wine_path from the
+#                  prefix's sc-launch.sh)
+#   --no-udev      leave the udev rule alone (when it's installed some other way)
+#   --no-launch    leave sc-launch.sh alone
+#
+# What install changes, all of it undone by uninstall:
+#   - C:\ProgramData\tracker6\: t6feed, t6start.exe, t6camctl.dll, a copy of
+#     the stand-in, and install.state;
+#   - the camera driver: t6cam.inf in C:\windows\inf, t6cam.sys in
+#     C:\windows\system32\drivers;
+#   - Game Hub's MediaCaptureClientLib.dll is replaced by the stand-in; Tobii's
+#     file is kept beside it as MediaCaptureClientLib_real.dll;
+#   - registry: the t6camctl COM class, DOTNET_SYSTEM_GLOBALIZATION_USENLS=1
+#     in the user environment, Wine's X11 display driver (Game Hub doesn't
+#     work with the Wayland one yet), and (if missing) the VC++ 2013 runtime
+#     marker;
+#   - sc-launch.sh: start Game Hub before the RSI Launcher and stop the prefix
+#     after the game (between "tracker6" marker lines);
+#   - /etc/udev/rules.d/60-tobii-tracker6.rules (asks for your password).
+set -u
+
+VERSION=0.2.0-dev
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# Tobii's MediaCaptureClientLib.dll that the bridge was tested with (Game Hub 5.0.0-ci006).
+TESTED_ORIGINAL=d15f45db546341c4cda8d2d365588a6fbeae7a0cae14bd94cffec78f485e1c8c
+STANDIN_MARK="MediaCaptureClientLib stand-in loaded"
+CLSID="{84197ADD-0D8D-4558-9DFB-947302AD20B4}"
+UDEV_RULE=/etc/udev/rules.d/60-tobii-tracker6.rules
+BEGIN_MARK="# >>> tracker6: Tobii Game Hub >>>"
+END_MARK="# <<< tracker6 <<<"
+
+# ---------------------------------------------------------------- output
+
+FIXES=0 WARNINGS=0
+if [ -t 1 ]; then GREEN=$'\033[32m' RED=$'\033[31m' YELLOW=$'\033[33m' PLAIN=$'\033[0m'
+else GREEN='' RED='' YELLOW='' PLAIN=''
+fi
+ok()   { printf '  %sok%s    %s\n' "$GREEN" "$PLAIN" "$*"; }
+fix()  { printf '  %sFIX%s   %s\n' "$RED" "$PLAIN" "$*"; FIXES=$((FIXES + 1)); }
+warn() { printf '  %snote%s  %s\n' "$YELLOW" "$PLAIN" "$*"; WARNINGS=$((WARNINGS + 1)); }
+info() { printf '        %s\n' "$*"; }
+step() { printf '\n%s\n' "$*"; }
+die()  { printf 'tracker6: %s\n' "$*" >&2; exit 1; }
+
+# ---------------------------------------------------------------- arguments
+
+CMD=${1:-}
+[ $# -gt 0 ] && shift
+PREFIX=${WINEPREFIX:-$HOME/Games/star-citizen}
+WINE_DIR=
+DO_UDEV=1 DO_LAUNCH=1
+while [ $# -gt 0 ]; do
+    case $1 in
+        --prefix) PREFIX=${2:?--prefix needs a folder}; shift 2 ;;
+        --wine) WINE_DIR=${2:?--wine needs a folder}; shift 2 ;;
+        --no-udev) DO_UDEV=0; shift ;;
+        --no-launch) DO_LAUNCH=0; shift ;;
+        -h|--help) CMD=help; shift ;;
+        *) die "unknown option: $1 (see tracker6 --help)" ;;
+    esac
+done
+PREFIX=${PREFIX%/}
+C=$PREFIX/drive_c
+DATA=$C/ProgramData/tracker6
+LAUNCH=$PREFIX/sc-launch.sh
+
+# ---------------------------------------------------------------- bundle
+
+# A release keeps everything in files/; a source checkout has them where the
+# build scripts leave them.
+src() {
+    if [ -d "$HERE/files" ]; then printf '%s/files/%s' "$HERE" "$1"; return; fi
+    case $1 in
+        t6feed|t6start.exe|t6camctl.dll|MediaCaptureClientLib.dll) printf '%s/bridge/%s' "$HERE" "$1" ;;
+        t6cam.sys|t6cam.inf) printf '%s/driver/%s' "$HERE" "$1" ;;
+        60-tobii-tracker6.rules) printf '%s/udev/%s' "$HERE" "$1" ;;
+        sc-launch-gamehub.sh) printf '%s/launch/%s' "$HERE" "$1" ;;
+    esac
+}
+BUNDLE="t6feed t6start.exe t6camctl.dll MediaCaptureClientLib.dll t6cam.sys t6cam.inf 60-tobii-tracker6.rules sc-launch-gamehub.sh"
+
+check_bundle() {
+    local f missing=
+    for f in $BUNDLE; do [ -f "$(src "$f")" ] || missing="$missing $f"; done
+    [ -z "$missing" ] && return 0
+    die "missing bridge files:$missing
+(in a source checkout, run bridge/build.sh and driver/build.sh first)"
+}
+
+# ---------------------------------------------------------------- prefix and Wine
+
+find_wine() {
+    if [ -z "$WINE_DIR" ] && [ -f "$LAUNCH" ]; then
+        WINE_DIR=$(sed -n 's/^[[:space:]]*export[[:space:]]\{1,\}wine_path=["'\'']\{0,1\}\([^"'\'']*\)["'\'']\{0,1\}[[:space:]]*$/\1/p' "$LAUNCH" | tail -1)
+    fi
+    WINE_DIR=${WINE_DIR%/}
+    [ -n "$WINE_DIR" ] && [ -x "$WINE_DIR/wine" ] && [ -x "$WINE_DIR/wineserver" ]
+}
+
+prefix_ok() { [ -f "$PREFIX/system.reg" ] && [ -f "$PREFIX/user.reg" ] && [ -d "$C" ]; }
+
+# Wine keeps one server socket per prefix, named from the folder's device and inode.
+prefix_running() {
+    local d
+    d=$(printf '/tmp/.wine-%d/server-%x-%x' "$(id -u)" "$(stat -c %d "$PREFIX")" "$(stat -c %i "$PREFIX")")
+    [ -S "$d/socket" ]
+}
+
+GH_DIR=
+find_gamehub() {
+    local d
+    for d in "$C"/users/*/AppData/Local/TobiiGameHub/current; do
+        [ -f "$d/TobiiGameHub.exe" ] && { GH_DIR=$d; return 0; }
+    done
+    return 1
+}
+gamehub_version() { sed -n 's:.*<version>\(.*\)</version>.*:\1:p' "$GH_DIR/sq.version" 2>/dev/null | head -1; }
+
+is_standin() { grep -q -a -F "$STANDIN_MARK" "$1" 2>/dev/null; }
+
+# The Tracker 6 patches are in the runner when its devenum.dll knows
+# "@device:pnp:" monikers (the devenum-pnp-monikers patch; stock Wine doesn't).
+runner_has_patches() {
+    local f
+    for f in "$WINE_DIR"/../lib*/wine/x86_64-windows/devenum.dll; do
+        [ -f "$f" ] && LC_ALL=C grep -q -a -P '@\x00d\x00e\x00v\x00i\x00c\x00e\x00:\x00p\x00n\x00p\x00:\x00' "$f" && return 0
+    done
+    return 1
+}
+
+wine_run() {
+    WINEPREFIX=$PREFIX WINEDEBUG=-all WINEDLLOVERRIDES="winemenubuilder.exe=d" "$WINE_DIR/wine" "$@"
+}
+
+# ---------------------------------------------------------------- registry files (read-only)
+
+# The value NAME (@ for the default) of KEY in a Wine registry file. KEY is
+# written as in the file, with doubled backslashes. Case-insensitive.
+reg_value() {
+    KEY="[$2]" NAME=$3 awk '
+        BEGIN { k = tolower(ENVIRON["KEY"]); n = ENVIRON["NAME"] == "@" ? "@=" : "\"" tolower(ENVIRON["NAME"]) "\"=" }
+        /^\[/ { l = tolower($0); inkey = substr(l, 1, length(k)) == k && (length(l) == length(k) || substr(l, length(k) + 1, 1) == " "); next }
+        inkey && index(tolower($0), n) == 1 { print substr($0, length(n) + 1); exit }
+    ' "$1"
+}
+
+# "key<TAB>value" for every key under PREFIXKEY (doubled backslashes) that has NAME.
+reg_find() {
+    KEY="[$2" NAME=$3 awk '
+        BEGIN { k = tolower(ENVIRON["KEY"]); n = "\"" tolower(ENVIRON["NAME"]) "\"=" }
+        /^\[/ { l = tolower($0); inkey = substr(l, 1, length(k)) == k; key = $0; sub(/^\[/, "", key); sub(/\] [0-9]+$/, "", key); next }
+        inkey && index(tolower($0), n) == 1 { print key "\t" substr($0, length(n) + 1) }
+    ' "$1"
+}
+
+T6_ENUM='System\\ControlSet001\\Enum\\USB\\VID_2104&PID_0410&MI_00'
+
+# The camera's interface keys created from t6cam.inf (one per category).
+t6_interface_keys() {
+    DC='[System\\ControlSet001\\Control\\DeviceClasses\\{' DEV='\\##?#USB#VID_2104&PID_0410&MI_00#' awk '
+        BEGIN { dc = tolower(ENVIRON["DC"]); dev = tolower(ENVIRON["DEV"]) }
+        /^\[/ {
+            l = tolower($0); sub(/\] [0-9]+$/, "", l)
+            if (substr(l, 1, length(dc)) != dc) next
+            i = index(l, dev); if (!i) next
+            if (index(substr(l, i + length(dev)), "\\")) next   # a subkey
+            key = $0; sub(/^\[/, "", key); sub(/\] [0-9]+$/, "", key); print key
+        }
+    ' "$PREFIX/system.reg"
+}
+
+# ---------------------------------------------------------------- the machine
+
+T6_USB='' T6_VIDEO=''
+find_tracker() {
+    local d n
+    T6_USB='' T6_VIDEO=''
+    for d in /sys/bus/usb/devices/*; do
+        [ "$(cat "$d/idVendor" 2>/dev/null)" = 2104 ] && [ "$(cat "$d/idProduct" 2>/dev/null)" = 0410 ] || continue
+        T6_USB=$(printf '/dev/bus/usb/%03d/%03d' "$(cat "$d/busnum")" "$(cat "$d/devnum")")
+    done
+    for d in /sys/class/video4linux/video*; do
+        [ "$(cat "$d/index" 2>/dev/null)" = 0 ] || continue
+        [ "$(cat "$d/device/../idVendor" 2>/dev/null)" = 2104 ] && [ "$(cat "$d/device/../idProduct" 2>/dev/null)" = 0410 ] || continue
+        n=${d##*/}; T6_VIDEO=/dev/$n
+    done
+    [ -n "$T6_USB" ]
+}
+
+have_turbojpeg() {
+    local l
+    for l in /sbin/ldconfig /usr/sbin/ldconfig ldconfig; do
+        command -v "$l" >/dev/null 2>&1 && { "$l" -p 2>/dev/null | grep -q 'libturbojpeg\.so\.0 '; return; }
+    done
+    return 1
+}
+
+as_root() {
+    if [ "$(id -u)" = 0 ]; then "$@"
+    elif command -v pkexec >/dev/null 2>&1 && { [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; }; then pkexec "$@"
+    elif command -v sudo >/dev/null 2>&1; then sudo "$@"
+    else return 1
+    fi
+}
+
+# ---------------------------------------------------------------- status
+
+status() {
+    step "Machine"
+    if find_tracker; then
+        ok "Tracker 6 plugged in"
+        if [ -z "$T6_VIDEO" ]; then fix "the tracker isn't showing up as a camera (is the uvcvideo module loaded?)"
+        elif [ -r "$T6_VIDEO" ] && [ -w "$T6_VIDEO" ]; then ok "camera $T6_VIDEO can be opened"
+        else fix "you can't open the camera $T6_VIDEO (add yourself to the 'video' group, then log out and in)"
+        fi
+        if [ -r "$T6_USB" ] && [ -w "$T6_USB" ]; then ok "Wine can reach the tracker's USB device"
+        else fix "Wine can't reach the tracker's USB device: run 'tracker6 repair' (installs the udev rule)"
+        fi
+    else
+        fix "no Tracker 6 found: plug it in (USB 2104:0410)"
+    fi
+    if [ "$DO_UDEV" = 1 ]; then
+        if [ -f "$UDEV_RULE" ]; then ok "udev rule installed"
+        else fix "udev rule missing ($UDEV_RULE): run 'tracker6 repair'"
+        fi
+    fi
+    if have_turbojpeg; then ok "TurboJPEG library present"
+    else fix "TurboJPEG missing: install it (Fedora: turbojpeg, Debian/Ubuntu: libturbojpeg0, Arch: libjpeg-turbo)"
+    fi
+    if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet tobii-adapter.service 2>/dev/null; then
+        warn "tobii-faithful's adapter is running; Star Citizen may connect to it instead of Game Hub"
+        info "stop it while you use Game Hub: systemctl --user stop tobii-adapter.service"
+    fi
+
+    step "Prefix $PREFIX"
+    if ! prefix_ok; then fix "not a Wine prefix (use --prefix)"; return; fi
+    if find_wine; then
+        ok "runner: $("$WINE_DIR/wine" --version 2>/dev/null) ($WINE_DIR)"
+        if runner_has_patches; then ok "the runner has the Tracker 6 patches"
+        else fix "this Wine runner doesn't have the Tracker 6 patches, so Game Hub won't find the tracker: switch the prefix to a LUG Wine runner that includes them"
+        fi
+    else
+        fix "no Wine runner found: pass --wine <runner>/bin"
+    fi
+    prefix_running && info "(the prefix is running)"
+    if [ "$(reg_value "$PREFIX/user.reg" 'Software\\Wine\\Drivers' Graphics)" = '"x11"' ]; then ok "Wine uses its X11 display driver"
+    else fix "Wine isn't set to its X11 display driver (Game Hub doesn't work with the Wayland one yet): run 'tracker6 repair'"
+    fi
+
+    if find_gamehub; then ok "Game Hub $(gamehub_version) installed"
+    else fix "Game Hub isn't installed in this prefix: run Tobii's installer in it first"
+    fi
+    if [ -n "$GH_DIR" ]; then
+        local dll=$GH_DIR/MediaCaptureClientLib.dll real=$GH_DIR/MediaCaptureClientLib_real.dll
+        if is_standin "$dll"; then
+            if cmp -s "$dll" "$(src MediaCaptureClientLib.dll)"; then ok "camera stand-in in place"
+            else fix "camera stand-in is an older version: run 'tracker6 repair'"
+            fi
+        else
+            fix "Game Hub has Tobii's camera library, not the stand-in (a Game Hub update?): run 'tracker6 repair'"
+        fi
+        if [ -f "$real" ]; then
+            if [ "$(sha256sum < "$real" | cut -d' ' -f1)" = "$TESTED_ORIGINAL" ]; then ok "Tobii's original kept (tested version)"
+            else warn "Tobii's original kept, but it's a version the bridge hasn't been tested with"
+            fi
+        elif is_standin "$dll"; then
+            warn "Tobii's original library isn't kept beside the stand-in; uninstall can't restore it (reinstall Game Hub instead)"
+        fi
+    fi
+
+    local f bad=
+    for f in t6feed t6start.exe t6camctl.dll MediaCaptureClientLib.dll; do cmp -s "$DATA/$f" "$(src "$f")" || bad="$bad $f"; done
+    if [ -z "$bad" ]; then ok "bridge files in C:\\ProgramData\\tracker6"
+    else fix "bridge files missing or out of date:$bad: run 'tracker6 repair'"
+    fi
+    if cmp -s "$C/windows/inf/t6cam.inf" "$(src t6cam.inf)" && cmp -s "$C/windows/system32/drivers/t6cam.sys" "$(src t6cam.sys)"; then
+        ok "camera driver files"
+    else
+        fix "camera driver files missing or out of date: run 'tracker6 repair'"
+    fi
+    if reg_find "$PREFIX/system.reg" "$T6_ENUM\\\\" Service | grep -q -i $'\t"t6cam"'; then
+        ok "camera driver installed by Wine"
+    else
+        info "camera driver not installed by Wine yet: that happens at the next start with the tracker plugged in"
+    fi
+
+    local v
+    v=$(reg_value "$PREFIX/system.reg" "Software\\\\Classes\\\\CLSID\\\\$CLSID\\\\InprocServer32" @)
+    if [ "$v" = '"C:\\ProgramData\\tracker6\\t6camctl.dll"' ]; then ok "camera control registered"
+    else fix "camera control (t6camctl) not registered: run 'tracker6 repair'"
+    fi
+    v=$(reg_value "$PREFIX/user.reg" 'Environment' DOTNET_SYSTEM_GLOBALIZATION_USENLS)
+    if [ "$v" = '"1"' ]; then ok ".NET language setting"
+    else fix ".NET language setting (DOTNET_SYSTEM_GLOBALIZATION_USENLS) missing: run 'tracker6 repair'"
+    fi
+    v=$(reg_value "$PREFIX/system.reg" 'Software\\Wow6432Node\\Microsoft\\VisualStudio\\12.0\\VC\\Runtimes\\x64' Installed)
+    if [ "$v" = dword:00000001 ]; then ok "VC++ 2013 marker"
+    else fix "VC++ 2013 marker missing (Game Hub would ask to update Visual C++): run 'tracker6 repair'"
+    fi
+
+    if [ "$DO_LAUNCH" = 1 ]; then
+        if [ ! -f "$LAUNCH" ]; then warn "no sc-launch.sh in the prefix: start Game Hub yourself before the game (C:\\ProgramData\\tracker6\\t6start.exe)"
+        elif launch_has_own_lines; then
+            if grep -q -F "$BEGIN_MARK" "$LAUNCH"; then fix "sc-launch.sh starts Game Hub twice (its own lines and tracker6's): run 'tracker6 repair'"
+            else ok "sc-launch.sh starts Game Hub (its own lines)"
+            fi
+        else
+            local want
+            want=$(mktemp) || die "can't make a temporary file"
+            if launch_with_blocks "$LAUNCH" "$want" && cmp -s "$want" "$LAUNCH"; then ok "sc-launch.sh starts Game Hub"
+            elif grep -q -F "$BEGIN_MARK" "$LAUNCH"; then fix "sc-launch.sh's Game Hub lines are out of date: run 'tracker6 repair'"
+            else fix "sc-launch.sh doesn't start Game Hub: run 'tracker6 repair'"
+            fi
+            rm -f "$want"
+        fi
+    fi
+}
+
+# ---------------------------------------------------------------- install steps
+
+put() { # put SRC DEST: copy by rename, so a file in use is never rewritten in place
+    mkdir -p "$(dirname "$2")" && cp -f "$1" "$2.tracker6-new" && mv -f "$2.tracker6-new" "$2"
+}
+
+state_get() { sed -n "s/^$1=//p" "$DATA/install.state" 2>/dev/null | tail -1; }
+state_set() {
+    mkdir -p "$DATA"
+    { grep -v "^$1=" "$DATA/install.state" 2>/dev/null; printf '%s=%s\n' "$1" "$2"; } > "$DATA/install.state.new"
+    mv -f "$DATA/install.state.new" "$DATA/install.state"
+}
+
+install_udev() {
+    [ "$DO_UDEV" = 1 ] || return 0
+    if [ -f "$UDEV_RULE" ] && cmp -s "$UDEV_RULE" "$(src 60-tobii-tracker6.rules)"; then ok "udev rule already installed"; return 0; fi
+    info "installing the udev rule needs your password"
+    if as_root sh -c 'install -m 644 "$1" "$2" && udevadm control --reload && udevadm trigger --action=change --subsystem-match=usb --attr-match=idVendor=2104 --attr-match=idProduct=0410' \
+        sh "$(src 60-tobii-tracker6.rules)" "$UDEV_RULE"; then
+        ok "udev rule installed"
+    else
+        fix "couldn't install the udev rule; as root: install -m 644 $(src 60-tobii-tracker6.rules) $UDEV_RULE"
+    fi
+}
+
+install_files() {
+    local f
+    for f in t6feed t6start.exe t6camctl.dll MediaCaptureClientLib.dll; do put "$(src "$f")" "$DATA/$f" || die "couldn't write $DATA/$f"; done
+    chmod +x "$DATA/t6feed"
+    ok "bridge files in C:\\ProgramData\\tracker6"
+    put "$(src t6cam.inf)" "$C/windows/inf/t6cam.inf" && put "$(src t6cam.sys)" "$C/windows/system32/drivers/t6cam.sys" \
+        || die "couldn't install the camera driver files"
+    ok "camera driver files"
+}
+
+install_standin() {
+    local dll=$GH_DIR/MediaCaptureClientLib.dll real=$GH_DIR/MediaCaptureClientLib_real.dll
+    [ -f "$dll" ] || die "Game Hub has no MediaCaptureClientLib.dll; reinstall Game Hub"
+    if ! is_standin "$dll"; then
+        # Tobii's file: a fresh install, or a Game Hub update replaced ours.
+        put "$dll" "$real" || die "couldn't keep Tobii's original library"
+        state_set original_sha256 "$(sha256sum < "$real" | cut -d' ' -f1)"
+        state_set gamehub_version "$(gamehub_version)"
+        ok "Tobii's original kept as MediaCaptureClientLib_real.dll"
+        [ "$(state_get original_sha256)" = "$TESTED_ORIGINAL" ] \
+            || warn "Game Hub $(gamehub_version)'s camera library is a version the bridge hasn't been tested with"
+    fi
+    put "$(src MediaCaptureClientLib.dll)" "$dll" || die "couldn't install the stand-in"
+    ok "camera stand-in in place"
+}
+
+install_registry() {
+    local reg=$C/windows/temp/tracker6-install.reg vc
+    vc=$(reg_value "$PREFIX/system.reg" 'Software\\Wow6432Node\\Microsoft\\VisualStudio\\12.0\\VC\\Runtimes\\x64' Installed)
+    [ -n "$(state_get vc_marker_added)" ] || state_set vc_marker_added "$([ -z "$vc" ] && echo 1 || echo 0)"
+    # Game Hub needs Wine's X11 display driver (LUG's newer runners default to
+    # Wayland). Keep the prefix's own setting for uninstall, as written in user.reg.
+    if [ -z "$(state_get graphics_before)" ]; then
+        local g
+        g=$(reg_value "$PREFIX/user.reg" 'Software\\Wine\\Drivers' Graphics)
+        state_set graphics_before "${g:-none}"
+    fi
+    mkdir -p "$C/windows/temp"
+    cat > "$reg" <<EOF
+Windows Registry Editor Version 5.00
+
+[HKEY_LOCAL_MACHINE\\Software\\Classes\\CLSID\\$CLSID]
+@="Tracker 6 camera control (t6camctl)"
+
+[HKEY_LOCAL_MACHINE\\Software\\Classes\\CLSID\\$CLSID\\InprocServer32]
+@="C:\\\\ProgramData\\\\tracker6\\\\t6camctl.dll"
+"ThreadingModel"="Both"
+
+[HKEY_CURRENT_USER\\Environment]
+"DOTNET_SYSTEM_GLOBALIZATION_USENLS"="1"
+
+[HKEY_CURRENT_USER\\Software\\Wine\\Drivers]
+"Graphics"="x11"
+EOF
+    [ -z "$vc" ] && cat >> "$reg" <<'EOF'
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Microsoft\VisualStudio\12.0\VC\Runtimes\x64]
+"Installed"=dword:00000001
+"Version"="v12.0.40664.00"
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Microsoft\VisualStudio\12.0\VC\Runtimes\x86]
+"Installed"=dword:00000001
+"Version"="v12.0.40664.00"
+EOF
+    import_reg "$reg" && ok "registry settings" || fix "couldn't write the registry settings"
+}
+
+# Import a .reg file into the prefix and wait for Wine to save it.
+import_reg() {
+    local win=C:\\windows\\temp\\${1##*/}
+    wine_run regedit /S "$win" >/dev/null 2>&1
+    local rc=$?
+    WINEPREFIX=$PREFIX "$WINE_DIR/wineserver" -w
+    rm -f "$1"
+    return $rc
+}
+
+# The two blocks from sc-launch-gamehub.sh, between the "# --- A" / "# --- B" lines.
+launch_block() {
+    awk -v want="$1" '/^# --- [AB]:/ { cur = substr($3, 1, 1); next } cur == want { print }' "$(src sc-launch-gamehub.sh)" \
+        | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}'
+}
+
+# sc-launch.sh without our blocks (the user's own script).
+launch_without_blocks() {
+    BEGIN_MARK=$BEGIN_MARK END_MARK=$END_MARK awk '
+        $0 == ENVIRON["BEGIN_MARK"] { skip = 1; next }
+        skip && $0 == ENVIRON["END_MARK"] { skip = 0; next }
+        !skip { print }
+    ' "$1"
+}
+
+# sc-launch.sh as install leaves it, written to $2; fails if there's nowhere to put the lines.
+launch_with_blocks() {
+    local a b block_a block_b
+    block_a=$(launch_block A) block_b=$(launch_block B)
+    [ -n "$block_a" ] && [ -n "$block_b" ] || die "the Game Hub launch lines are missing from $(src sc-launch-gamehub.sh)"
+    launch_without_blocks "$LAUNCH" > "$2.base"
+    a=$(grep -n '^[[:space:]]*"\$wine_path"/wineserver -k[[:space:]]*$' "$2.base" | tail -1 | cut -d: -f1)
+    b=$(grep -n 'RSI Launcher\.exe"' "$2.base" | grep -v '^[0-9]*:[[:space:]]*#' | tail -1 | cut -d: -f1)
+    if [ -z "$a" ] || [ -z "$b" ] || [ "$a" -ge "$b" ]; then rm -f "$2.base"; return 1; fi
+    BLOCK_A="$BEGIN_MARK
+$block_a
+$END_MARK" BLOCK_B="$BEGIN_MARK
+$block_b
+$END_MARK" awk -v a="$a" -v b="$b" '
+        { print }
+        NR == a { print ENVIRON["BLOCK_A"] }
+        NR == b { print ENVIRON["BLOCK_B"] }
+    ' "$2.base" > "$2"
+    rm -f "$2.base"
+}
+
+# True when sc-launch.sh starts Game Hub with lines of its own (e.g. the LUG
+# Helper's template carries them), outside our markers.
+launch_has_own_lines() {
+    launch_without_blocks "$LAUNCH" | grep -v '^[[:space:]]*#' | grep -q 't6start\.exe'
+}
+
+install_launch() {
+    [ "$DO_LAUNCH" = 1 ] || return 0
+    if [ ! -f "$LAUNCH" ]; then warn "no sc-launch.sh: start C:\\ProgramData\\tracker6\\t6start.exe before the game yourself"; return 0; fi
+    local new=$LAUNCH.tracker6-new
+    if launch_has_own_lines; then
+        if grep -q -F "$BEGIN_MARK" "$LAUNCH"; then
+            launch_without_blocks "$LAUNCH" > "$new" && chmod --reference="$LAUNCH" "$new" && mv -f "$new" "$LAUNCH" \
+                || die "couldn't update sc-launch.sh"
+            rm -f "$LAUNCH.tracker6-backup"
+            ok "sc-launch.sh starts Game Hub with its own lines (tracker6's copy removed)"
+        else
+            ok "sc-launch.sh starts Game Hub with its own lines"
+        fi
+        return 0
+    fi
+    if ! launch_with_blocks "$LAUNCH" "$new"; then
+        fix "couldn't find where to add the Game Hub lines in sc-launch.sh; add them by hand from $(src sc-launch-gamehub.sh)"
+        return 0
+    fi
+    if cmp -s "$new" "$LAUNCH"; then rm -f "$new"; ok "sc-launch.sh starts Game Hub"; return 0; fi
+    [ -f "$LAUNCH.tracker6-backup" ] || launch_without_blocks "$LAUNCH" > "$LAUNCH.tracker6-backup"
+    chmod --reference="$LAUNCH" "$new" "$LAUNCH.tracker6-backup" && mv -f "$new" "$LAUNCH" || die "couldn't update sc-launch.sh"
+    ok "sc-launch.sh starts Game Hub before the RSI Launcher (your original: sc-launch.sh.tracker6-backup)"
+}
+
+preflight_write() {
+    check_bundle
+    prefix_ok || die "$PREFIX is not a Wine prefix (use --prefix)"
+    find_wine || die "no Wine runner found for $PREFIX; pass --wine <runner>/bin"
+    prefix_running && die "the prefix is running: close Game Hub, the RSI Launcher and Star Citizen first (or run: WINEPREFIX=\"$PREFIX\" \"$WINE_DIR/wineserver\" -k)"
+    return 0
+}
+
+install() {
+    preflight_write
+    find_gamehub || die "Game Hub isn't installed in $PREFIX: run Tobii's Game Hub installer in it first"
+    step "Installing the Tracker 6 bridge $VERSION into $PREFIX"
+    install_udev
+    install_files
+    install_standin
+    install_registry
+    install_launch
+    state_set version "$VERSION"
+    state_set installed "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    status
+    summary
+}
+
+# ---------------------------------------------------------------- uninstall
+
+uninstall() {
+    preflight_write
+    step "Removing the Tracker 6 bridge from $PREFIX"
+    if find_gamehub; then
+        local dll=$GH_DIR/MediaCaptureClientLib.dll real=$GH_DIR/MediaCaptureClientLib_real.dll
+        if is_standin "$dll"; then
+            if [ -f "$real" ]; then mv -f "$real" "$dll" && ok "Tobii's camera library restored"
+            else warn "Tobii's original camera library wasn't kept; reinstall Game Hub to get it back"
+            fi
+        else
+            rm -f "$real"
+            ok "Game Hub already has Tobii's camera library"
+        fi
+    fi
+
+    # The driver files go first: starting Wine for regedit below also starts its
+    # device manager, which would reinstall t6cam for a plugged-in tracker.
+    rm -f "$C/windows/inf/t6cam.inf" "$C/windows/system32/drivers/t6cam.sys" && ok "camera driver removed"
+
+    # Registry: our COM class, the environment setting, the VC++ marker if we
+    # added it, and everything Wine created when it installed t6cam for the camera.
+    local reg=$C/windows/temp/tracker6-uninstall.reg k d
+    mkdir -p "$C/windows/temp"
+    {
+        printf 'Windows Registry Editor Version 5.00\n\n'
+        printf '[-HKEY_LOCAL_MACHINE\\Software\\Classes\\CLSID\\%s]\n\n' "$CLSID"
+        printf '[HKEY_CURRENT_USER\\Environment]\n"DOTNET_SYSTEM_GLOBALIZATION_USENLS"=-\n\n'
+        # Wine's display driver as it was before install (the raw .reg value), or unset.
+        local g
+        g=$(state_get graphics_before)
+        case $g in
+            none) printf '[HKEY_CURRENT_USER\\Software\\Wine\\Drivers]\n"Graphics"=-\n\n' ;;
+            '"'*) printf '[HKEY_CURRENT_USER\\Software\\Wine\\Drivers]\n"Graphics"=%s\n\n' "$g" ;;
+        esac
+        if [ "$(state_get vc_marker_added)" = 1 ]; then
+            printf '[-HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\Microsoft\\VisualStudio\\12.0\\VC\\Runtimes\\x64]\n\n'
+            printf '[-HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\Microsoft\\VisualStudio\\12.0\\VC\\Runtimes\\x86]\n\n'
+        fi
+        while IFS= read -r k; do printf '[-HKEY_LOCAL_MACHINE\\%s]\n\n' "${k//\\\\/\\}"; done < <(t6_interface_keys)
+        while IFS=$'\t' read -r k d; do
+            d=${d#\"}; d=${d%\"}
+            [ -n "$d" ] && printf '[-HKEY_LOCAL_MACHINE\\System\\ControlSet001\\Control\\Class\\%s]\n\n' "${d//\\\\/\\}"
+        done < <(reg_find "$PREFIX/system.reg" "$T6_ENUM\\\\" Driver)
+        printf '[-HKEY_LOCAL_MACHINE\\System\\ControlSet001\\Enum\\USB\\VID_2104&PID_0410&MI_00]\n\n'
+        printf '[-HKEY_LOCAL_MACHINE\\System\\ControlSet001\\Services\\t6cam]\n'
+    } > "$reg"
+    import_reg "$reg" && ok "registry settings removed" || fix "couldn't remove the registry settings"
+
+    rm -rf "$DATA" && ok "C:\\ProgramData\\tracker6 removed"
+
+    if [ "$DO_LAUNCH" = 1 ] && [ -f "$LAUNCH" ] && grep -q -F "$BEGIN_MARK" "$LAUNCH"; then
+        launch_without_blocks "$LAUNCH" > "$LAUNCH.tracker6-new" && chmod --reference="$LAUNCH" "$LAUNCH.tracker6-new" \
+            && mv -f "$LAUNCH.tracker6-new" "$LAUNCH" && rm -f "$LAUNCH.tracker6-backup" \
+            && ok "Game Hub lines removed from sc-launch.sh"
+    fi
+
+    if [ "$DO_UDEV" = 1 ] && [ -f "$UDEV_RULE" ]; then
+        info "removing the udev rule needs your password"
+        if as_root sh -c 'rm -f "$1" && udevadm control --reload' sh "$UDEV_RULE"; then ok "udev rule removed"
+        else fix "couldn't remove $UDEV_RULE; remove it as root"
+        fi
+    fi
+    info "Game Hub itself stays installed; uninstall it from the prefix if you no longer want it."
+}
+
+summary() {
+    printf '\n'
+    if [ "$FIXES" = 0 ]; then
+        printf 'All set. Start Star Citizen from the LUG Helper as usual: Game Hub starts\n'
+        printf 'hidden before the RSI Launcher. The first time, open Game Hub and run its\n'
+        printf 'setup (it asks whether the tracker is above or below the screen).\n'
+    else
+        printf '%d thing(s) to fix (marked FIX above).\n' "$FIXES"
+    fi
+}
+
+# ---------------------------------------------------------------- main
+
+case $CMD in
+    install) install; [ "$FIXES" = 0 ] ;;
+    repair) printf 'Repairing: installing again puts back anything missing or replaced.\n'; install; [ "$FIXES" = 0 ] ;;
+    status) printf 'tracker6 %s\n' "$VERSION"; status; summary; [ "$FIXES" = 0 ] ;;
+    version|--version) printf '%s\n' "$VERSION" ;;
+    uninstall) uninstall ;;
+    help|-h|--help|"") sed -n '2,/^set -u/{/^set -u/d;s/^# \{0,1\}//;p}' "$0" ;;
+    *) die "unknown command: $CMD (install, status, repair, uninstall, version)" ;;
+esac

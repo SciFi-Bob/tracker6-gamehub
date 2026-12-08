@@ -1,0 +1,4 @@
+# Tobii Tracker 6 (2104:0410): let the logged-in user open the camera's USB
+# device, which Wine needs to see it. Installed by tracker6.
+# The 60- prefix matters: uaccess tags must be set before 73-seat-late.rules.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="2104", ATTR{idProduct}=="0410", TAG+="uaccess"

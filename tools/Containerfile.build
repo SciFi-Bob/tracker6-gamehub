@@ -1,0 +1,8 @@
+# Release build environment: Ubuntu 24.04 has glibc 2.39, the oldest glibc
+# LUG's Wine runners support, so t6feed built here runs wherever they do.
+# mingw-w64 builds the Windows parts (stand-in, t6camctl, t6start, t6cam.sys).
+FROM docker.io/library/ubuntu:24.04
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      g++ gcc-mingw-w64-x86-64 mingw-w64-x86-64-dev binutils ca-certificates \
+ && rm -rf /var/lib/apt/lists/*

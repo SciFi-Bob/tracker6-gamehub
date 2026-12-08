@@ -1,0 +1,8 @@
+# build outputs
+bridge/t6feed
+*.exe
+*.dll
+*.sys
+*.o
+build/
+dist/
